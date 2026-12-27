@@ -7,7 +7,7 @@
 name: atc
 version: 5.0.0
 version_header: src/atc_version.h
-description: AT commands on a UART for modems, WiFi and Bluetooth modules, by DMA and without malloc, on the STM32 HAL
+description: AT commands on a UART for modems, WiFi and Bluetooth modules, by DMA or interrupt, without malloc, on the STM32 HAL
 repository: https://github.com/nimaltd/atc
 license: Apache-2.0
 
@@ -35,7 +35,7 @@ requires:
       note: one for each module, asynchronous at its baud rate, 8 bits, no parity, with its global interrupt enabled
     - type: dma
       count: 1
-      note: the UART's receive, byte wide, Circular best, with its interrupt enabled
+      note: best, not a must. The UART's receive, byte wide, Circular, with its interrupt enabled
 
 stm32:
   requires:

@@ -18,15 +18,17 @@ It sends a command, waits for the answer you name and hands it to you. What the 
 - A table of the lines the module sends by itself, written the way its manual writes them: `"+CMTI:"`, `"+IPD,<id>,<len>:"`
 - Raw data with any byte in it, zeros and `OK` included. A packet of 1460 bytes needs no memory of 1460
 - **No malloc.** You give it one array, and it takes nothing else
-- Reception by DMA, so the CPU does nothing for a byte, and a loop that is late loses nothing for as long as you choose
+- Reception by DMA, so the CPU does nothing for a byte, and a loop that is late loses nothing for as long as you choose. No DMA channel left? The UART's interrupt does it too
+- The interrupt of a line that went quiet wakes your program when a message is there, so it can [sleep until then](#sleep-until-something-comes)
+- [Raw bytes both ways](#raw-bytes-both-ways), for a module that turns into a wire: transparent mode, or a PPP of yours
 - `atc_command_nb()` and `atc_process()` for programs that never wait
 - Nothing is read or parsed in an interrupt, and your functions are never called from one
 - One place to see every byte in both directions, for a log
 - As many modules as you like, each with a handle of its own
-- Small: about 3.3 KB of flash, and 128 bytes of RAM for each module besides your array
+- Small: about 3.6 KB of flash, and 136 bytes of RAM for each module besides your array
 - Unit tested on every commit
 
-It knows no module by name, so it has no `connect()` and no `send_sms()`: you write the commands from the module's manual. PPP and transparent mode, where the UART stops being AT commands, are not in it. A module that ends its answers with nothing at all, as an HM-10 does, does not work with it.
+It knows no module by name, so it has no `connect()` and no `send_sms()`: you write the commands from the module's manual. Nor has it a PPP, only the raw bytes that lwIP's needs. A module that ends its answers with nothing at all, as an HM-10 does, does not work with `atc_command()`.
 
 ---
 
@@ -102,10 +104,12 @@ The target is INTERFACE, the same kind `libnima` writes: the sources compile as 
 ## 🔌 CubeMX
 
 - **The UART**: Mode **Asynchronous**, at the module's baud rate, 8 bits, no parity
-- **DMA Settings**, **Add**, the UART's **RX**: **Mode Circular**, data width **Byte**. Normal works too, but after each round the interrupt has to start it again within one byte, 87 us at 115200 baud. A family with a GPDMA, such as the H5 and U5, has it on the GPDMA's own page: a channel in **Standard Request Mode** is the simple way there, and works as Normal does
-- **NVIC Settings**: enable the UART's **global interrupt**
+- **DMA Settings**, **Add**, the UART's **RX**: **Mode Circular**, data width **Byte**. Normal works too, but at the end of the memory the interrupt has to start it again within one byte, 87 us at 115200 baud. A family with a GPDMA, such as the H5 and U5, has it on the GPDMA's own page: a channel in **Standard Request Mode** is the simple way there, and works as Normal does
+- **NVIC Settings**: enable the UART's **global interrupt**. The library needs it, with a DMA as well
 - **RX** pin: **Pull-up**, so a module that is off sends no noise
 - The UART's **TX** needs no DMA, as its interrupt sends. With one, in **Mode Normal**, the DMA does it, and then the DMA has to reach your text and data
+
+**No DMA on the RX** works as well, and there is nothing to set for it: the library sees what the UART has. Each byte is then an interrupt, one every 87 us at 115200 baud, and no other interrupt may keep the CPU for longer than that. Above 230400 baud, use a DMA. On a family where the UART has a **Fifo Mode**, leave it on **Disable** without a DMA, or the last bytes of a message stay in it.
 
 In `main()`, `MX_DMA_Init()` has to come before the UART's init. You set the order in **Project Manager**, **Advanced Settings**.
 
@@ -130,6 +134,7 @@ static void on_sms(atc_t *handle, const atc_message_t *message)
 
 static const atc_event_t events[] = {
     { "+CMTI:", on_sms },
+    { NULL, NULL },
 };
 
 int main(void)
@@ -139,7 +144,7 @@ int main(void)
     /* ... HAL init, MX_GPIO_Init(), MX_DMA_Init(), MX_USART1_UART_Init() ... */
 
     atc_init(&modem, &huart1, memory, sizeof(memory));
-    atc_set_events(&modem, events, sizeof(events) / sizeof(events[0]));
+    atc_set_events(&modem, events);
 
     /* The module repeats every command until it is told not to. */
     atc_command(&modem, "ATE0", "OK", NULL, 0, 300);
@@ -157,19 +162,21 @@ int main(void)
 }
 ```
 
-And in a user code section of the same file, the callback of a full DMA:
+And in a user code section of the same file, the callback of the UART:
 
 ```c
-void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 {
     if (huart == &huart1)
     {
-        atc_irq(&modem);
+        atc_irq(&modem, Size);
     }
 }
 ```
 
-It counts the rounds of the DMA, and starts one that is not circular again. **Without it, nobody notices when bytes are lost.**
+The HAL calls it when the memory is half full, when it is full, and when the line went quiet, which is the end of a message. `atc_irq()` keeps the receiver going, and reads nothing. **Without it, bytes are lost.**
+
+The table ends with `{ NULL, NULL }`, so there is no size to give. Forget that row, and the library reads on behind the table.
 
 ### What to expect
 
@@ -278,6 +285,7 @@ static void on_data(atc_t *handle, const atc_message_t *message)
 
 static const atc_event_t events[] = {
     { "+IPD,<len>:", on_data },
+    { NULL, NULL },
 };
 ```
 
@@ -308,6 +316,42 @@ Half of the array receives. It is how long your loop may stay away without losin
 | 2048 | 88 ms | 1023 |
 
 At 9600 baud it is twelve times as long. `atc_command()` reads while it waits, so only your own code counts. When bytes were lost all the same, `modem.data.lost` counts it, and a command that ran at the time ends with `ATC_ERR_LOST`.
+
+### Sleep until something comes
+
+`HAL_UARTEx_RxEventCallback()` comes when a message is over, so it is the place to wake up from. With an RTOS, give the thread a flag there:
+
+```c
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
+{
+    if (huart == &huart1)
+    {
+        atc_irq(&modem, Size);
+        osThreadFlagsSet(modemTaskHandle, 1);
+    }
+}
+
+void StartModemTask(void *argument)
+{
+    /* ... atc_init() and atc_set_events() ... */
+
+    while (1)
+    {
+        osThreadFlagsWait(1, osFlagsWaitAny, osWaitForever);
+        atc_process(&modem);
+    }
+}
+```
+
+Now the callback calls the RTOS, so the priority of the UART's interrupt and of its DMA has to be one FreeRTOS allows, 5 or a higher number as CubeMX sets it up.
+
+Bare metal, `__WFI()` at the end of the main loop does it. The CPU sleeps there until the next interrupt.
+
+- A message longer than half of the receiving memory wakes it more than once, so nothing is written over while it sleeps
+- `atc_command()` needs none of this. It waits by itself
+- After `atc_command_nb()`, wake up every few milliseconds as well, with `10` in place of `osWaitForever`. Only `atc_process()` sees that the time is over
+
+This is for Sleep mode, where the UART goes on. In Stop mode it does not hear anything: see [Stop mode, and another baud rate](#stop-mode-and-another-baud-rate).
 
 ### Without waiting
 
@@ -354,12 +398,54 @@ static void on_unknown(atc_t *handle, const atc_message_t *message)
 static const atc_event_t commands[] = {
     { "AT+LED=<state>", on_led },
     { "<any>", on_unknown },
+    { NULL, NULL },
 };
 ```
 
 Call `atc_process()` in the main loop, and nothing more. A line may end with `\r`, `\n` or both.
 
-`atc_write()` sends its text as it is, with no line end of its own, and returns once it is out. It is also the way to send `+++` or a single Ctrl+Z.
+`atc_write()` sends its text as it is, with no line end of its own, and returns once it is out. It is also the way to send a single Ctrl+Z. `atc_write_data()` does the same for bytes, zeros included.
+
+### Raw bytes both ways
+
+In transparent mode a module is no more than a wire. What you send goes to the other side as it is, and what comes from there comes with nothing in front of it. `atc_raw()` gives every byte to one function:
+
+```c
+static void on_byte(atc_t *handle, const atc_message_t *message)
+{
+    /* message->len bytes at message->data, just as they came. */
+}
+
+void talk(void)
+{
+    if (atc_command(&modem, "AT+CIPSEND", ">", NULL, 0, 1000) == ATC_ERR_NONE)
+    {
+        atc_raw(&modem, on_byte);
+        atc_write_data(&modem, data, sizeof(data));
+
+        /* ... atc_process() in the loop calls on_byte() ... */
+
+        /* Back to AT commands. The module wants a quiet second before and after it. */
+        HAL_Delay(1000);
+        atc_write(&modem, "+++");
+        HAL_Delay(1000);
+        atc_raw(&modem, NULL);
+    }
+}
+```
+
+Bytes right behind the `CONNECT` or the `>` are not lost. They wait for `atc_raw()`. Until `atc_raw(&modem, NULL)` a command gets `ATC_ERR_BUSY`, as its answer would go to your function, and the table of events rests.
+
+| Module | Into it | What to expect |
+|---|---|---|
+| ESP8266, ESP32 | `AT+CIPMODE=1` and a connection, then `AT+CIPSEND` | `">"` |
+| SIM7600 | `AT+CIPMODE=1`, then `AT+CIPOPEN=0,"TCP",...` | `"CONNECT<rate>"` |
+| SIM800 | `AT+CIPMODE=1`, then `AT+CIPSTART=...` | `"CONNECT"` |
+| Quectel | `AT+QIOPEN=...` with access mode 2 | `"CONNECT"` |
+| Any modem, for PPP | `ATD*99#` | `"CONNECT<rate>"` |
+| HC-05 with its KEY pin low | Nothing, it is a wire from the start | |
+
+For PPP, `on_byte()` gives the bytes to lwIP's `pppos_input()`, and the output function of `pppos_create()` calls `atc_write_data()`.
 
 ### See what goes on
 
@@ -374,7 +460,7 @@ void atc_trace_cb(atc_t *handle, bool sent, const uint8_t *data, uint16_t len)
 
 It is called from the main loop or the thread, never from an interrupt. What it takes is time your loop is away, so give the log a UART at least as fast as the module's, or a larger array.
 
-### Sleep, and another baud rate
+### Stop mode, and another baud rate
 
 `atc_stop()` ends the reception, and `atc_start()` begins it again. In between you may stop the STM32 or set up the UART anew:
 
@@ -401,7 +487,7 @@ Set `OSAL_RTOS` in your `osal_config.h`:
 
 A command from `atc_command_nb()` belongs to the thread that started it. While it runs, the others get `ATC_ERR_BUSY`.
 
-`atc_irq()` uses nothing of the RTOS, so the UART's interrupt and the DMA's may have any priority.
+`atc_irq()` uses nothing of the RTOS, so the UART's interrupt and the DMA's may have any priority, as long as you call nothing of the RTOS there yourself.
 
 Start the RTOS first. With one set, call every other function from a thread, `atc_init()` included, and never from `main()` before the kernel starts.
 
@@ -413,20 +499,22 @@ Start the RTOS first. With one set, call every other function from a thread, `at
 |---|---|
 | `atc_err_t atc_init(atc_t *handle, UART_HandleTypeDef *huart, uint8_t *memory, uint16_t size)` | Set up a module, and receive into `memory` |
 | `atc_err_t atc_stop(atc_t *handle)`, `atc_err_t atc_start(atc_t *handle)` | Stop to receive, and receive again |
-| `void atc_set_events(atc_t *handle, const atc_event_t *events, uint16_t count)` | Who gets the lines that come by themselves. Right after `atc_init()` |
-| `void atc_irq(atc_t *handle)` | From `HAL_UART_RxCpltCallback()` |
+| `void atc_set_events(atc_t *handle, const atc_event_t *events)` | Who gets the lines that come by themselves. Right after `atc_init()` |
+| `void atc_irq(atc_t *handle, uint16_t size)` | From `HAL_UARTEx_RxEventCallback()` |
 | `atc_err_t atc_command(atc_t *handle, const char *command, const char *expect, char *answer, size_t size, uint32_t timeout_ms)` | Send a command, and wait for its answer |
 | `atc_err_t atc_command_data(atc_t *handle, const char *command, const void *data, uint16_t len, const char *expect, char *answer, size_t size, uint32_t timeout_ms)` | The same, with bytes after the prompt |
 | `atc_err_t atc_command_nb(...)`, `atc_err_t atc_command_data_nb(...)` | The same as a job. Return at once |
 | `atc_err_t atc_process(atc_t *handle)` | Read, call your functions, move the job on, and say how it goes |
 | `atc_err_t atc_write(atc_t *handle, const char *text)` | Send text as it is |
+| `atc_err_t atc_write_data(atc_t *handle, const void *data, uint16_t len)` | Send bytes as they are |
+| `atc_err_t atc_raw(atc_t *handle, atc_handler_t handler)` | Give every byte that comes to one function. `NULL` to read lines again |
 | `void atc_trace_cb(atc_t *handle, bool sent, const uint8_t *data, uint16_t len)` | Yours to write: every byte in both directions |
 
 | Error | Means |
 |---|---|
 | `ATC_ERR_NONE` | Done, or started. It is 0 |
-| `ATC_ERR_INVALID` | A handle that is not set up or is stopped, a UART without a DMA on its RX, less than 64 bytes of memory, or an empty command |
-| `ATC_ERR_BUSY` | A command runs, or the call came from one of your functions for a line |
+| `ATC_ERR_INVALID` | A handle that is not set up or is stopped, less than 64 bytes of memory, or an empty command |
+| `ATC_ERR_BUSY` | A command runs, `atc_raw()` is on, or the call came from one of your functions for a line |
 | `ATC_ERR_UART` | The command did not go out |
 | `ATC_ERR_TIMEOUT` | What you expect did not come. `answer` has what did |
 | `ATC_ERR_ERROR` | The module said `ERROR`, or a line you named after a `\|`. `answer` has it |
@@ -442,7 +530,7 @@ A `NULL` pointer is a bug in the calling code, so it is not returned as an error
 
 ## 🧪 Running the tests
 
-The tests run on your PC, not on hardware. They have a UART, a DMA that writes round and round, a modem and a clock that moves by the microsecond. The modem answers as the manuals of the SIM800, SIM7600, BG96 and ESP32 say. Its raw data has `OK`, `ERROR` and `>` in it, and is cut in two at every place there is. The loop comes too late by any number of bytes, and then every line is either whole or counted as lost. All of it runs four times: with a DMA that sends and without, with one that receives in Circular mode and in Normal, with an RTOS and bare metal. You need cmake and any C compiler, nothing else: [Unity](https://github.com/ThrowTheSwitch/Unity) is vendored into `test/unity/`, so there is nothing to install.
+The tests run on your PC, not on hardware. They have a UART with its interrupts and its DMA, a modem and a clock that moves by the microsecond. The modem answers as the manuals of the SIM800, SIM7600, BG96 and ESP32 say. Its raw data has `OK`, `ERROR` and `>` in it, and is cut in two at every place there is. The loop comes too late by any number of bytes, and then every line is either whole or counted as lost. All of it runs six times: with a DMA that sends and without, with one that receives in Circular mode, one in Normal and none, with an RTOS and bare metal. And all of that twice, as the HAL tells of a full memory in one way today and did in another before. You need cmake and any C compiler, nothing else: [Unity](https://github.com/ThrowTheSwitch/Unity) is vendored into `test/unity/`, so there is nothing to install.
 
 One command does everything:
 
@@ -470,18 +558,18 @@ Version 4 is kept as the release [4.3.0](https://github.com/nimaltd/atc/releases
 |---|---|
 | `atc.h`, `atc.c` at the top, `NimaLTD.I-CUBE-ATC_conf.h` | `src/atc.h`, `src/atc.c`, and no configuration file |
 | The CubeMX pack | libNIMA, or the files by hand |
-| DMA on RX in Normal mode, and on TX | DMA on RX in Circular mode, and none needed on TX |
+| DMA on RX in Normal mode, and on TX | The same works. Circular is better on RX, and neither is a must |
 | `ATC_HandleTypeDef hAtc` | `atc_t modem` |
 | `ATC_Init(&hAtc, &huart1, 256, "Name")`, memory from malloc | `atc_init(&modem, &huart1, memory, sizeof(memory))`, memory of yours |
 | `ATC_DeInit()` | `atc_stop()`, and `atc_start()` to go on |
-| `ATC_IdleLineCallback(&hAtc, Size)` in `HAL_UARTEx_RxEventCallback()` | `atc_irq(&modem)` in `HAL_UART_RxCpltCallback()` |
+| `ATC_IdleLineCallback(&hAtc, Size)` in `HAL_UARTEx_RxEventCallback()` | `atc_irq(&modem, Size)` in the same place |
 | `ATC_Loop(&hAtc)` | `atc_process(&modem)` |
 | `ATC_SendReceive(&hAtc, "AT\r\n", 100, &resp, 300, 2, "OK", "ERROR")` returning 1 or 2 | `atc_command(&modem, "AT", "OK", answer, sizeof(answer), 300)`. No line end in the command, and ERROR is known |
 | The number of the answer that came | `ATC_ERR_NONE` for the first, `ATC_ERR_ERROR` for the ones after a `\|`. `answer` says which |
 | `ATC_Send(&hAtc, "AT+X=%d\r\n", 100, n)` | `snprintf()` first, then `atc_command()`, or `atc_write()` with no answer to wait for |
 | `ATC_Receive()` | `atc_command()` with `NULL` as the command |
 | Sending the data after `>` with a second call | `atc_command_data()` |
-| `ATC_SetEvents()` with `{ NULL, NULL }` at the end | `atc_set_events()` with a count |
+| `ATC_SetEvents()` with `{ NULL, NULL }` at the end | `atc_set_events()`, with the same last row |
 | `ATC_SetCommands()`, a handler that fills `response` | The same table as the events. The handler calls `atc_write()` |
 | `ATC_DEBUG` | `atc_trace_cb()` |
 | `ATC_RTOS` | `OSAL_RTOS` in `osal_config.h` |
@@ -493,7 +581,9 @@ The [changelog](CHANGELOG.md) lists what is fixed.
 
 ## 🛠️ Troubleshooting
 
-**`ATC_ERR_INVALID` from `atc_init()`.** The UART has no DMA on its RX, or `atc_init()` comes before `MX_USART1_UART_Init()`. A DMA on its TX has to be in Normal mode.
+**`HAL_UARTEx_ReceiveToIdle_DMA` is not known to the compiler.** The HAL is too old. Update the firmware package in CubeMX, and generate the project again.
+
+**`ATC_ERR_INVALID` from `atc_init()`.** It comes before `MX_USART1_UART_Init()`, or the DMA on the UART's TX is not in Normal mode.
 
 **Always `ATC_ERR_UART`.** The UART's global interrupt is off in **NVIC Settings**, or something else sends on the same UART.
 
@@ -505,7 +595,7 @@ The [changelog](CHANGELOG.md) lists what is fixed.
 
 **An answer that belongs to the command before.** That one ended with `ATC_ERR_TIMEOUT`, and its answer came later. Give it the time the manual says.
 
-**`modem.data.lost` counts up.** The loop stays away for too long: a larger array, or `atc_process()` more often.
+**`modem.data.lost` counts up.** The loop stays away for too long: a larger array, or `atc_process()` more often. When it counts with every message, `HAL_UARTEx_RxEventCallback()` does not call `atc_irq()`.
 
 ## 🤝 Contributing
 

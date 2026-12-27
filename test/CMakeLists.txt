@@ -16,16 +16,23 @@ endif()
 
 # The stub main.h stands in for your project's, and the osal in fake/ for the real one,
 # which has its own tests. The test file has the UART, its DMA, the modem and the clock,
-# and runs everything four times, for each kind of DMA with an RTOS or without.
-add_executable(test_atc test_atc.c ../src/atc.c)
-target_include_directories(test_atc PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src
-    ${CMAKE_CURRENT_SOURCE_DIR}/stub
-    ${CMAKE_CURRENT_SOURCE_DIR}/fake)
-target_compile_features(test_atc PRIVATE c_std_11)
-target_compile_options(test_atc PRIVATE ${ATC_WARNINGS})
-target_link_libraries(test_atc PRIVATE unity)
-add_test(NAME atc COMMAND test_atc)
+# and runs everything six times, for each way to receive and to send, with an RTOS or
+# without. It is built for the HAL of today, and for one that does not name its events.
+function(atc_suite name)
+    add_executable(test_${name} test_atc.c ../src/atc.c)
+    target_include_directories(test_${name} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src
+        ${CMAKE_CURRENT_SOURCE_DIR}/stub
+        ${CMAKE_CURRENT_SOURCE_DIR}/fake)
+    target_compile_features(test_${name} PRIVATE c_std_11)
+    target_compile_definitions(test_${name} PRIVATE ${ARGN})
+    target_compile_options(test_${name} PRIVATE ${ATC_WARNINGS})
+    target_link_libraries(test_${name} PRIVATE unity)
+    add_test(NAME ${name} COMMAND test_${name})
 
-# A fault that never lets a loop end fails here, not hangs.
-set_tests_properties(atc PROPERTIES TIMEOUT 60)
+    # A fault that never lets a loop end fails here, not hangs.
+    set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+endfunction()
+
+atc_suite(atc)
+atc_suite(atc_old_hal OLD_HAL)

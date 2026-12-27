@@ -52,6 +52,13 @@
 #define DMA_NORMAL              0x00000000U
 #define DMA_CIRCULAR            0x00000020U
 
+/* A HAL from before these had names is played with OLD_HAL. */
+#ifndef OLD_HAL
+#define HAL_UART_RXEVENT_TC     0x00000000U
+#define HAL_UART_RXEVENT_HT     0x00000001U
+#define HAL_UART_RXEVENT_IDLE   0x00000002U
+#endif
+
 #define __HAL_UART_DISABLE_IT(h, it)    uart_disable_it((h), (it))
 #define __HAL_DMA_GET_COUNTER(h)        dma_counter(h)
 
@@ -114,11 +121,16 @@ typedef struct
  */
 typedef struct
 {
-    UART_InitTypeDef  Init;    /**< Its settings.                             */
-    __IO uint32_t     gState;  /**< HAL_UART_STATE_BUSY_TX while it sends.    */
-    __IO uint32_t     RxState; /**< HAL_UART_STATE_BUSY_RX while it receives. */
-    DMA_HandleTypeDef *hdmatx; /**< The DMA that sends, or NULL.              */
-    DMA_HandleTypeDef *hdmarx; /**< The DMA that receives, or NULL.           */
+    UART_InitTypeDef  Init;        /**< Its settings.                             */
+    __IO uint32_t     gState;      /**< HAL_UART_STATE_BUSY_TX while it sends.    */
+    __IO uint32_t     RxState;     /**< HAL_UART_STATE_BUSY_RX while it receives. */
+    uint16_t          RxXferSize;  /**< Bytes this reception has room for.        */
+    __IO uint16_t     RxXferCount; /**< Bytes still to come, without a DMA.       */
+#ifndef OLD_HAL
+    __IO uint32_t     RxEventType; /**< What the callback is called for.          */
+#endif
+    DMA_HandleTypeDef *hdmatx;     /**< The DMA that sends, or NULL.              */
+    DMA_HandleTypeDef *hdmarx;     /**< The DMA that receives, or NULL.           */
 
 } UART_HandleTypeDef;
 
@@ -185,9 +197,17 @@ HAL_StatusTypeDef HAL_UART_Transmit_DMA(UART_HandleTypeDef *huart, const uint8_t
 
 /*****************************************************************************************************/
 /**
- * @brief Receive by DMA.
+ * @brief Receive by DMA, until the memory is full or the line goes quiet.
  */
-HAL_StatusTypeDef HAL_UART_Receive_DMA(UART_HandleTypeDef *huart, uint8_t *pData, uint16_t Size);
+HAL_StatusTypeDef HAL_UARTEx_ReceiveToIdle_DMA(UART_HandleTypeDef *huart, uint8_t *pData,
+                                               uint16_t Size);
+
+/*****************************************************************************************************/
+/**
+ * @brief Receive by interrupt, until the memory is full or the line goes quiet.
+ */
+HAL_StatusTypeDef HAL_UARTEx_ReceiveToIdle_IT(UART_HandleTypeDef *huart, uint8_t *pData,
+                                              uint16_t Size);
 
 /*****************************************************************************************************/
 /**

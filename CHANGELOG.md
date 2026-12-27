@@ -16,9 +16,9 @@ call with its new one, under "Coming from version 4".
   ERROR, an answer that did not fit, or bytes that were lost.
 - The answer goes into your own array, not a pointer into the library's buffer.
 - `ERROR`, `+CME ERROR:` and `+CMS ERROR:` end a command at once, without being named.
-- The receive DMA goes round and round, and the interrupt only counts its rounds. The
-  UART's idle line is not used any more.
-- The transmitter needs no DMA.
+- The receive DMA may be circular, and goes on while the loop is busy.
+- A DMA is no longer a must, neither to receive nor to send. The UART's interrupt does
+  it as well.
 - Events and slave commands are one table, with patterns such as `"+IPD,<id>,<len>:"`.
 - A command is plain text, without a line end and without printf fields.
 - Waits and the mutex go through [osal](https://github.com/nimaltd/osal), for bare
@@ -31,7 +31,8 @@ call with its new one, under "Coming from version 4".
 - `atc_command_data()`, for a command that asks for data with a prompt.
 - Raw data of any length and with any byte in it, handed on in pieces.
 - Commands whose result comes after the OK or before it.
-- `atc_stop()` and `atc_start()`, for sleep and for another baud rate.
+- `atc_raw()` and `atc_write_data()`, for the transparent mode of a module and for PPP.
+- `atc_stop()` and `atc_start()`, for Stop mode and for another baud rate.
 - `atc_trace_cb()`, which sees every byte in both directions.
 - Unit tests, with CI on every commit.
 - `libnima.yml`, so [libNIMA](https://github.com/nimaltd/libNIMA) can install it.

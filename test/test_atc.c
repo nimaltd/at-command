@@ -72,8 +72,8 @@ static DMA_HandleTypeDef  dma_tx;
 static DMA_HandleTypeDef  dma_rx;
 static uint8_t            memory[MEMORY];
 
-/* The kind of build that is played: bit 0 a DMA that sends, bit 1 one that receives in Normal
-   mode. An RTOS runs in two of the four. */
+/* The kind of build that is played: bit 0 a DMA that sends, and above it how it receives. An RTOS
+   runs in half of them. */
 static uint32_t config;
 
 /* The clock, in microseconds, and the tick it began with. */
@@ -93,10 +93,18 @@ static uint32_t          tx_aborts;
 
 /* The receiver. */
 static uint8_t  *rx_data;
-static uint16_t rx_size;
-static bool     rx_full;             /* Its interrupt waits.        */
+static bool     rx_half;             /* These interrupts wait to be served. */
+static bool     rx_full;
+static bool     rx_idle;
+static bool     rx_ready;            /* A byte waits for its interrupt.     */
+static bool     rx_overrun;          /* The next one came before that.      */
+static uint8_t  rx_byte;
+static uint64_t rx_quiet_at;         /* When the line counts as idle.       */
 static bool     rx_refused;
-static bool     rx_irq;              /* The application has the call. */
+static bool     rx_irq;              /* The application has the call.       */
+static bool     dma_first;           /* Of two that wait, the DMA's is it.  */
+static uint32_t woken;               /* How often the application was.      */
+static bool     locked;              /* The HAL begins to send.             */
 static bool     parity_it;
 static bool     error_it;
 static uint32_t aborts;
@@ -129,6 +137,8 @@ static uint32_t traced_in_len;
 /* What the handlers were given: the lines, and the bytes in < >. */
 static char     events[400000];
 static uint32_t events_len;
+static char     raw[4000];           /* What on_raw() was given. */
+static uint32_t raw_len;
 static uint32_t handler_us;          /* How long one takes. */
 static void     (*in_handler)(void);
 
@@ -185,6 +195,11 @@ static void spend(uint64_t us)
         if ((tx_data != NULL) && !tx_stuck && ((tx_start + ((tx_done + 1ULL) * CHAR_US)) < next))
         {
             next = tx_start + ((tx_done + 1ULL) * CHAR_US);
+        }
+
+        if (rx_quiet_at < next)
+        {
+            next = rx_quiet_at;
         }
 
         now = (next > now) ? next : now;
@@ -365,12 +380,57 @@ static void hear(uint8_t byte)
  * ****************************************************************************************************
 */
 
-/* One byte has come to the STM32. The DMA needs no interrupt for it. */
+/* The three ways to receive. */
+static bool by_interrupt(void)
+{
+    return (uart.hdmarx == NULL);
+}
+
+static bool goes_round(void)
+{
+    return !by_interrupt() && (dma_rx.Init.Mode == DMA_CIRCULAR);
+}
+
+/* HAL_UARTEx_RxEventCallback() of the application, with what the HAL tells it. */
+static void rx_event(uint32_t type, uint32_t size)
+{
+#ifdef OLD_HAL
+    (void)type;
+#else
+    uart.RxEventType = type;
+#endif
+
+    if (rx_irq)
+    {
+        atc_irq(&modem, (uint16_t)size);
+        woken++;
+    }
+}
+
+/* What the HAL calls the three. The old one has no names to go with them. */
+#ifdef OLD_HAL
+#define EVENT_FULL  0U
+#define EVENT_HALF  1U
+#define EVENT_IDLE  2U
+#else
+#define EVENT_FULL  HAL_UART_RXEVENT_TC
+#define EVENT_HALF  HAL_UART_RXEVENT_HT
+#define EVENT_IDLE  HAL_UART_RXEVENT_IDLE
+#endif
+
+/* One byte has come to the STM32. A DMA needs no interrupt for it. */
 static void receive(uint8_t byte, bool noisy)
 {
-    if ((uart.RxState != HAL_UART_STATE_BUSY_RX) || (dma_rx.Counter == 0U))
+    if (uart.RxState != HAL_UART_STATE_BUSY_RX)
     {
         /* Nobody takes it. */
+    }
+    else if (by_interrupt())
+    {
+        /* Noise is stored as any other byte. */
+        rx_overrun = rx_ready;
+        rx_byte    = rx_ready ? rx_byte : byte;
+        rx_ready   = true;
     }
     else if (noisy)
     {
@@ -380,20 +440,111 @@ static void receive(uint8_t byte, bool noisy)
             uart.RxState = HAL_UART_STATE_READY;
         }
     }
-    else
+    else if (dma_rx.Counter > 0U)
     {
-        rx_data[rx_size - dma_rx.Counter] = byte;
+        rx_data[uart.RxXferSize - dma_rx.Counter] = byte;
         dma_rx.Counter--;
+        rx_half = rx_half || (dma_rx.Counter == ((uart.RxXferSize + 1U) / 2U));
 
         if (dma_rx.Counter == 0U)
         {
-            rx_full = true;
-
-            if (dma_rx.Init.Mode == DMA_CIRCULAR)
-            {
-                dma_rx.Counter = rx_size;
-            }
+            rx_full        = true;
+            dma_rx.Counter = goes_round() ? uart.RxXferSize : 0U;
         }
+    }
+    else
+    {
+        /* The DMA is at its end, and its interrupt still waits. */
+    }
+}
+
+/* A byte without a DMA. */
+static void byte_interrupt(void)
+{
+    if (rx_overrun)
+    {
+        /* The HAL ends the reception, and tells only its error callback. */
+        uart.RxState = HAL_UART_STATE_READY;
+    }
+    else
+    {
+        rx_data[uart.RxXferSize - uart.RxXferCount] = rx_byte;
+        uart.RxXferCount--;
+
+        if (uart.RxXferCount == 0U)
+        {
+            uart.RxState = HAL_UART_STATE_READY;
+            rx_event(EVENT_FULL, uart.RxXferSize);
+        }
+    }
+
+    rx_ready   = false;
+    rx_overrun = false;
+}
+
+/* The DMA is half way, or at the end. A new HAL looks how far it is by now. */
+static void dma_interrupt(void)
+{
+    uint32_t done = uart.RxXferSize - dma_rx.Counter;
+
+    if (rx_half)
+    {
+        rx_half = false;
+#ifdef OLD_HAL
+        done = uart.RxXferSize / 2U;
+#endif
+        rx_event(EVENT_HALF, done);
+    }
+
+    if (rx_full)
+    {
+        rx_full = false;
+        done    = uart.RxXferSize - dma_rx.Counter;
+
+        if (!goes_round())
+        {
+            uart.RxState = HAL_UART_STATE_READY;
+        }
+
+#ifdef OLD_HAL
+        done = 0U;
+#endif
+        rx_event(EVENT_FULL, (done > 0U) ? done : uart.RxXferSize);
+    }
+}
+
+/* The line is quiet. */
+static void idle_interrupt(void)
+{
+    uint32_t left = by_interrupt() ? uart.RxXferCount : dma_rx.Counter;
+
+    rx_idle = false;
+
+    if (uart.RxState != HAL_UART_STATE_BUSY_RX)
+    {
+        /* The HAL has it off. */
+    }
+    else if ((left > 0U) && (left < uart.RxXferSize))
+    {
+        if (!goes_round())
+        {
+            /* The abort takes what waits of the DMA with it. */
+            uart.RxState = HAL_UART_STATE_READY;
+            rx_half      = false;
+        }
+
+        rx_event(EVENT_IDLE, uart.RxXferSize - left);
+    }
+#ifndef OLD_HAL
+    else if ((left == uart.RxXferSize) && goes_round())
+    {
+        /* Right at the end of the memory. Told a second time, or before the DMA tells it. */
+        rx_event(EVENT_IDLE, uart.RxXferSize);
+    }
+#endif
+    else
+    {
+        /* Nothing has come. */
     }
 }
 
@@ -403,7 +554,14 @@ static void deliver(void)
     while ((coming_out < coming_in) && (coming_at[coming_out] <= now))
     {
         coming_out++;
+        rx_quiet_at = coming_at[coming_out - 1U] + CHAR_US;
         receive(coming[coming_out - 1U], coming_noisy[coming_out - 1U]);
+    }
+
+    if (rx_quiet_at <= now)
+    {
+        rx_quiet_at = UINT64_MAX;
+        rx_idle     = true;
     }
 
     while ((tx_data != NULL) && !tx_stuck && (tx_done < tx_size) &&
@@ -423,22 +581,22 @@ static void deliver(void)
             uart.gState = HAL_UART_STATE_READY;
         }
 
-        if (rx_full)
+        if (rx_ready)
         {
-            rx_full = false;
-
-            if (dma_rx.Init.Mode == DMA_NORMAL)
-            {
-                uart.RxState = HAL_UART_STATE_READY;
-            }
-
-            /* HAL_UART_RxCpltCallback() of the application. */
-            if (rx_irq)
-            {
-                atc_irq(&modem);
-            }
+            byte_interrupt();
         }
 
+        if (dma_first)
+        {
+            dma_interrupt();
+        }
+
+        if (rx_idle)
+        {
+            idle_interrupt();
+        }
+
+        dma_interrupt();
         in_isr = false;
     }
 }
@@ -451,6 +609,11 @@ static HAL_StatusTypeDef transmit(UART_HandleTypeDef *huart, const uint8_t *data
     TEST_ASSERT_EQUAL_HEX32(HAL_UART_STATE_READY, uart.gState);
     TEST_ASSERT_FALSE(in_isr);
     TEST_ASSERT_TRUE(size > 0U);
+
+    /* It takes a moment, and the handle is locked for that. */
+    locked = true;
+    spend(2U);
+    locked = false;
 
     if (tx_refused == 1U)
     {
@@ -485,25 +648,48 @@ HAL_StatusTypeDef HAL_UART_Transmit_DMA(UART_HandleTypeDef *huart, const uint8_t
     return transmit(huart, pData, Size);
 }
 
-HAL_StatusTypeDef HAL_UART_Receive_DMA(UART_HandleTypeDef *huart, uint8_t *pData, uint16_t Size)
+static HAL_StatusTypeDef start_receive(UART_HandleTypeDef *huart, uint8_t *data, uint16_t size)
 {
     HAL_StatusTypeDef status = HAL_ERROR;
 
     TEST_ASSERT_EQUAL_PTR(&uart, huart);
     TEST_ASSERT_EQUAL_HEX32(HAL_UART_STATE_READY, uart.RxState);
+    TEST_ASSERT_TRUE((size > 0U) && (size <= (MEMORY / 2U)));
 
-    if (!rx_refused)
+    if (!rx_refused && !locked)
     {
-        status         = HAL_OK;
-        uart.RxState   = HAL_UART_STATE_BUSY_RX;
-        rx_data        = pData;
-        rx_size        = Size;
-        dma_rx.Counter = Size;
-        parity_it      = true;
-        error_it       = true;
+        status           = HAL_OK;
+        uart.RxState     = HAL_UART_STATE_BUSY_RX;
+        uart.RxXferSize  = size;
+        uart.RxXferCount = size;
+        rx_data          = data;
+        rx_half          = false;
+        rx_full          = false;
+        rx_idle          = false;
+        rx_ready         = false;
+        rx_overrun       = false;
+        parity_it        = true;
+        error_it         = true;
     }
 
     return status;
+}
+
+HAL_StatusTypeDef HAL_UARTEx_ReceiveToIdle_DMA(UART_HandleTypeDef *huart, uint8_t *pData,
+                                               uint16_t Size)
+{
+    TEST_ASSERT_FALSE(by_interrupt());
+    dma_rx.Counter = Size;
+
+    return start_receive(huart, pData, Size);
+}
+
+HAL_StatusTypeDef HAL_UARTEx_ReceiveToIdle_IT(UART_HandleTypeDef *huart, uint8_t *pData,
+                                              uint16_t Size)
+{
+    TEST_ASSERT_TRUE(by_interrupt());
+
+    return start_receive(huart, pData, Size);
 }
 
 HAL_StatusTypeDef HAL_UART_AbortTransmit(UART_HandleTypeDef *huart)
@@ -521,6 +707,7 @@ HAL_StatusTypeDef HAL_UART_Abort(UART_HandleTypeDef *huart)
     (void)HAL_UART_AbortTransmit(huart);
     aborts++;
     uart.RxState = HAL_UART_STATE_READY;
+    rx_half      = false;
     rx_full      = false;
 
     return HAL_OK;
@@ -626,6 +813,21 @@ static void on_any(atc_t *handle, const atc_message_t *message)
     }
 }
 
+/* All of it, as atc_raw() hands it on. */
+static void on_raw(atc_t *handle, const atc_message_t *message)
+{
+    TEST_ASSERT_EQUAL_PTR(&modem, handle);
+    TEST_ASSERT_FALSE(in_isr);
+    TEST_ASSERT_EQUAL_STRING("", message->line);
+    TEST_ASSERT_TRUE(message->len > 0U);
+    TEST_ASSERT_EQUAL_UINT32(raw_len, message->offset);
+    TEST_ASSERT_EQUAL_HEX32(UINT32_MAX, message->left);
+    memcpy(&raw[raw_len], message->data, message->len);
+    raw_len += message->len;
+    raw[raw_len] = '\0';
+    spend(handler_us);
+}
+
 /* For a table with two rows that fit one line. */
 static void on_other(atc_t *handle, const atc_message_t *message)
 {
@@ -640,6 +842,8 @@ static void forget(void)
 {
     events_len = 0U;
     events[0]  = '\0';
+    raw_len    = 0U;
+    raw[0]     = '\0';
 }
 
 /* A main loop with other work in it, for a while. */
@@ -702,11 +906,11 @@ void setUp(void)
     uart.Init.BaudRate = 115200U;
     uart.gState        = HAL_UART_STATE_READY;
     uart.RxState       = HAL_UART_STATE_READY;
-    uart.hdmarx        = &dma_rx;
+    uart.hdmarx        = (config < 4U) ? &dma_rx : NULL;
     uart.hdmatx        = ((config & 1U) != 0U) ? &dma_tx : NULL;
     dma_tx.Init.Mode   = DMA_NORMAL;
-    dma_rx.Init.Mode   = ((config & 2U) != 0U) ? DMA_NORMAL : DMA_CIRCULAR;
-    has_rtos           = (config == 1U) || (config == 2U);
+    dma_rx.Init.Mode   = (config < 2U) ? DMA_CIRCULAR : DMA_NORMAL;
+    has_rtos           = (config == 1U) || (config == 2U) || (config == 5U);
 
     now             = 500U;
     tick_base       = 0U;
@@ -716,9 +920,17 @@ void setUp(void)
     tx_stuck        = false;
     tx_refused      = 0U;
     tx_aborts       = 0U;
+    rx_half         = false;
     rx_full         = false;
+    rx_idle         = false;
+    rx_ready        = false;
+    rx_overrun      = false;
+    rx_quiet_at     = UINT64_MAX;
     rx_refused      = false;
     rx_irq          = true;
+    dma_first       = true;
+    woken           = 0U;
+    locked          = false;
     aborts          = 0U;
     coming_in       = 0U;
     coming_out      = 0U;
@@ -774,18 +986,23 @@ void tearDown(void)
 
 static void test_null_pointers(void)
 {
+    static const atc_event_t nobody[] = { { "RING", NULL }, { NULL, NULL } };
+
     ASSERTS(atc_init(NULL, &uart, memory, sizeof(memory)));
     ASSERTS(atc_init(&modem, NULL, memory, sizeof(memory)));
     ASSERTS(atc_init(&modem, &uart, NULL, sizeof(memory)));
     init();
     ASSERTS(atc_stop(NULL));
     ASSERTS(atc_start(NULL));
-    ASSERTS((atc_set_events(NULL, NULL, 0U), 0));
-    ASSERTS((atc_set_events(&modem, NULL, 1U), 0));
-    ASSERTS((atc_irq(NULL), 0));
+    ASSERTS((atc_set_events(NULL, NULL), 0));
+    ASSERTS((atc_set_events(&modem, nobody), 0));
+    ASSERTS((atc_irq(NULL, 1U), 0));
     ASSERTS(atc_process(NULL));
     ASSERTS(atc_write(NULL, "AT"));
     ASSERTS(atc_write(&modem, NULL));
+    ASSERTS(atc_write_data(NULL, "x", 1U));
+    ASSERTS(atc_write_data(&modem, NULL, 1U));
+    ASSERTS(atc_raw(NULL, NULL));
     ASSERTS(atc_command(NULL, "AT", "OK", NULL, 0U, 1U));
     ASSERTS(atc_command(&modem, "AT", NULL, NULL, 0U, 1U));
     ASSERTS(atc_command_nb(NULL, "AT", "OK", NULL, 0U, 1U));
@@ -812,8 +1029,10 @@ static void refused(void)
                       atc_command_data_nb(&modem, "AT", "x", 1U, "OK", NULL, 0U, SOON));
     TEST_ASSERT_EQUAL(ATC_ERR_INVALID, atc_process(&modem));
     TEST_ASSERT_EQUAL(ATC_ERR_INVALID, atc_write(&modem, "AT"));
+    TEST_ASSERT_EQUAL(ATC_ERR_INVALID, atc_write_data(&modem, "AT", 2U));
+    TEST_ASSERT_EQUAL(ATC_ERR_INVALID, atc_raw(&modem, NULL));
     TEST_ASSERT_EQUAL(ATC_ERR_INVALID, atc_stop(&modem));
-    atc_irq(&modem);
+    atc_irq(&modem, 1U);
     TEST_ASSERT_EQUAL_UINT32(before, aborts);
     TEST_ASSERT_EQUAL_HEX32(HAL_UART_STATE_READY, uart.RxState);
     TEST_ASSERT_EQUAL_UINT32(0U, sent_len);
@@ -829,11 +1048,6 @@ static void test_init_looks_at_what_it_is_given(void)
     TEST_ASSERT_EQUAL(ATC_ERR_INVALID, atc_init(&modem, &uart, memory, sizeof(memory)));
     refused();
     uart.Init.BaudRate = 115200U;
-
-    uart.hdmarx = NULL;
-    TEST_ASSERT_EQUAL(ATC_ERR_INVALID, atc_init(&modem, &uart, memory, sizeof(memory)));
-    refused();
-    uart.hdmarx = &dma_rx;
 
     uart.hdmatx      = &dma_tx;
     dma_tx.Init.Mode = DMA_CIRCULAR;
@@ -855,7 +1069,7 @@ static void test_init_starts_to_receive(void)
     TEST_ASSERT_EQUAL_UINT32(1U, aborts);
     TEST_ASSERT_EQUAL_HEX32(HAL_UART_STATE_BUSY_RX, uart.RxState);
     TEST_ASSERT_EQUAL_PTR(memory, rx_data);
-    TEST_ASSERT_EQUAL_UINT16(RING, rx_size);
+    TEST_ASSERT_EQUAL_UINT16(by_interrupt() ? (RING / 2U) : RING, uart.RxXferSize);
     TEST_ASSERT_FALSE(parity_it);
     TEST_ASSERT_FALSE(error_it);
     TEST_ASSERT_EQUAL_UINT32(0U, modem.data.lost);
@@ -874,7 +1088,7 @@ static void test_the_smallest_memory(void)
     memset(tight, 0x5A, sizeof(tight));
     play(talk, COUNT(talk));
     TEST_ASSERT_EQUAL(ATC_ERR_NONE, atc_init(&modem, &uart, tight, ATC_SIZE_MIN + 1U));
-    TEST_ASSERT_EQUAL_UINT16(32U, rx_size);
+    TEST_ASSERT_EQUAL_UINT16(by_interrupt() ? 16U : 32U, uart.RxXferSize);
     TEST_ASSERT_EQUAL(ATC_ERR_NONE, command("AT+GMR", "OK"));
     TEST_ASSERT_EQUAL_STRING("+GMR: 3456789012345678901234567", answer);
     TEST_ASSERT_EACH_EQUAL_HEX8(0x5A, &tight[ATC_SIZE_MIN + 1U], 4U);
@@ -1479,12 +1693,13 @@ static const atc_event_t table[] = {
     { "<id>,CLOSED", on_any },
     { "CLOSED", on_any },
     { "+QIURC: \"recv\",<id>,<len>", on_any },
+    { NULL, NULL },
 };
 
 static void init_events(void)
 {
     init();
-    atc_set_events(&modem, table, (uint16_t)COUNT(table));
+    atc_set_events(&modem, table);
 }
 
 static void test_lines_that_fit_a_pattern(void)
@@ -1530,11 +1745,11 @@ static void test_lines_that_fit_a_pattern(void)
 
     for (uint32_t i = 0U; i < COUNT(pairs); i++)
     {
-        const atc_event_t row = { pairs[i].pattern, on_any };
+        const atc_event_t row[] = { { pairs[i].pattern, on_any }, { NULL, NULL } };
         char              expected[40];
 
         snprintf(expected, sizeof(expected), "%s;", pairs[i].line);
-        atc_set_events(&modem, &row, 1U);
+        atc_set_events(&modem, row);
         forget();
         say(pairs[i].line);
         say("\r\n");
@@ -1542,7 +1757,7 @@ static void test_lines_that_fit_a_pattern(void)
         TEST_ASSERT_EQUAL_STRING_MESSAGE(pairs[i].fits ? expected : "", events, pairs[i].pattern);
     }
 
-    atc_set_events(&modem, NULL, 0U);
+    atc_set_events(&modem, NULL);
     forget();
     say("RING\r\n");
     loop(5000U, 50U);
@@ -1551,7 +1766,7 @@ static void test_lines_that_fit_a_pattern(void)
 
 static void test_events_with_and_without_a_command(void)
 {
-    static const atc_event_t all = { "<whatever>", on_any };
+    static const atc_event_t all[] = { { "<whatever>", on_any }, { NULL, NULL } };
     static const exchange_t talk[] = {
         { "AT+CSQ", "\r\nRING\r\n\r\n+CSQ: 27,99\r\n\r\n+CMTI: \"SM\",3\r\n\r\nOK\r\n"
                     "\r\n+CREG: 1\r\n", 0U, NULL },
@@ -1600,11 +1815,11 @@ static void test_events_with_and_without_a_command(void)
     TEST_ASSERT_EQUAL_STRING("", events);
 
     /* A row for everything leaves the command its own. */
-    atc_set_events(&modem, &all, 1U);
+    atc_set_events(&modem, all);
     TEST_ASSERT_EQUAL(ATC_ERR_NONE, command("AT+CREG?", "OK"));
     TEST_ASSERT_EQUAL_STRING("+CREG: 0,1", answer);
     TEST_ASSERT_EQUAL_STRING("RING;", events);
-    atc_set_events(&modem, table, (uint16_t)COUNT(table));
+    atc_set_events(&modem, table);
 
     /* And what the command expects is the command's too. */
     forget();
@@ -1733,13 +1948,13 @@ static void test_headers_that_are_none(void)
 /* Two headers with a line end after the first alone. A '\n' of the second one's bytes is a byte. */
 static void test_bytes_that_begin_with_a_line_end(void)
 {
-    static const atc_event_t only = { "+IPD,<len>:", on_any };
+    static const atc_event_t only[] = { { "+IPD,<len>:", on_any }, { NULL, NULL } };
 
     init_events();
     say("+IPD0\r\n+IPD,3:\nab+IPD2\n\n\n+IPD2\r\n\n\n");
     loop(10000U, 100U);
     TEST_ASSERT_EQUAL_STRING("+IPD0<>;+IPD,3:<\nab>;+IPD2<\n\n>;+IPD2<\n\n>;", events);
-    atc_set_events(&modem, &only, 1U);
+    atc_set_events(&modem, only);
     forget();
     say("+IPD,3:\nab");
     loop(10000U, 100U);
@@ -1803,6 +2018,119 @@ static void test_a_length_that_is_wrong(void)
     forget();
     TEST_ASSERT_EQUAL(ATC_ERR_TIMEOUT, atc_command(&modem, "ATX", "OK", NULL, 0U, 10U));
     loop(20000U, 100U);
+    TEST_ASSERT_EQUAL_STRING("RING;", events);
+}
+
+/*
+ * ****************************************************************************************************
+ * Tests: no more than a wire
+ * ****************************************************************************************************
+*/
+
+/* What is right behind the CONNECT or the prompt goes to the handler, however it is cut. */
+static void test_a_wire(void)
+{
+#define BEHIND  "\n\r\nOK\r\nERROR\r\nRING\r\n+IPD,3:abc>>@ \r\r\n\x01\xFF"
+
+    static const exchange_t talk[] = {
+        { "ATD*99#", "\r\nRING\r\nCONNECT 115200\r\n" BEHIND, 0U, NULL },
+        { "ATO", "\nCONNECT\n" BEHIND, 0U, NULL },
+        { "AT+CIPSEND", "\r\nOK\r\n\r\n>" BEHIND, 0U, NULL },
+        { "AT+SEND", "OK\r>" BEHIND, 0U, NULL },
+        { "AT", "\r\nOK\r\n", 0U, NULL },
+    };
+    static const char *const expect[] = { "CONNECT<rate>", "CONNECT<rate>", ">", ">" };
+
+    for (uint32_t i = 0U; i < 300U; i++)
+    {
+        setUp();
+        init_events();
+        play(talk, COUNT(talk));
+        TEST_ASSERT_EQUAL(ATC_ERR_NONE, atc_command_nb(&modem, talk[i % 4U].command, expect[i % 4U],
+                                                       answer, sizeof(answer), SOON));
+        TEST_ASSERT_EQUAL(ATC_ERR_BUSY, atc_raw(&modem, on_raw));
+        TEST_ASSERT_EQUAL(ATC_ERR_NONE, finish(20U + (i * 9U)));
+        TEST_ASSERT_EQUAL_STRING(((i % 4U) == 0U) ? "RING;" : "", events);
+        TEST_ASSERT_EQUAL(ATC_ERR_NONE, atc_raw(&modem, on_raw));
+        loop(6000U, 1U + (i * 7U));
+        TEST_ASSERT_EQUAL_STRING(BEHIND, raw);
+
+        /* An answer would go to the handler, so nobody may ask. */
+        TEST_ASSERT_EQUAL(ATC_ERR_BUSY, command("AT", "OK"));
+        TEST_ASSERT_EQUAL(ATC_ERR_BUSY, atc_command_nb(&modem, "AT", "OK", NULL, 0U, SOON));
+
+        sent_len = 0U;
+        TEST_ASSERT_EQUAL(ATC_ERR_INVALID, atc_write_data(&modem, "x", 0U));
+        TEST_ASSERT_EQUAL(ATC_ERR_NONE, atc_write_data(&modem, "\0AT\r\n\xFF", 6U));
+        TEST_ASSERT_EQUAL_UINT32(6U, sent_len);
+        TEST_ASSERT_EQUAL_MEMORY("\0AT\r\n\xFF", sent, 6U);
+
+        /* And back to lines. */
+        events_len = 0U;
+        say("the end\r\n");
+        loop(3000U, 100U);
+        TEST_ASSERT_EQUAL(ATC_ERR_NONE, atc_raw(&modem, NULL));
+        say("RING\r\n");
+        loop(3000U, 100U);
+        TEST_ASSERT_EQUAL_STRING(BEHIND "the end\r\n", raw);
+        TEST_ASSERT_EQUAL_STRING("RING;", events);
+        heard_len = 0U;
+        TEST_ASSERT_EQUAL(ATC_ERR_NONE, command("AT", "OK"));
+        TEST_ASSERT_EQUAL_UINT32(0U, modem.data.lost);
+    }
+}
+
+/* From the middle of a line, and of a packet. Half a line is none afterwards. */
+static void test_a_wire_from_the_middle(void)
+{
+    init_events();
+    say("+IPD,100:abc");
+    loop(3000U, 100U);
+    TEST_ASSERT_EQUAL_STRING("+IPD,100:<abc", events);
+    TEST_ASSERT_EQUAL(ATC_ERR_NONE, atc_raw(&modem, on_raw));
+    say("def");
+    loop(3000U, 100U);
+    TEST_ASSERT_EQUAL_STRING("def", raw);
+    TEST_ASSERT_EQUAL(ATC_ERR_NONE, atc_raw(&modem, NULL));
+    forget();
+    say("RING\r\nxx");
+    loop(3000U, 100U);
+    TEST_ASSERT_EQUAL_STRING("RING;", events);
+    TEST_ASSERT_EQUAL(ATC_ERR_NONE, atc_raw(&modem, on_raw));
+    TEST_ASSERT_EQUAL(ATC_ERR_NONE, atc_raw(&modem, NULL));
+    say("RING\r\n");
+    loop(3000U, 100U);
+    TEST_ASSERT_EQUAL_STRING("RING;RING;", events);
+}
+
+/* What is lost is counted, and the rest goes on to the handler. So it does after a sleep. */
+static void test_a_wire_with_a_hole(void)
+{
+    init_events();
+    TEST_ASSERT_EQUAL(ATC_ERR_NONE, atc_raw(&modem, on_raw));
+
+    for (uint32_t i = 0U; i <= RING; i++)
+    {
+        say("x");
+    }
+
+    spend((RING + 3U) * CHAR_US);
+    (void)atc_process(&modem);
+    TEST_ASSERT_EQUAL_UINT32(1U, modem.data.lost);
+    say("RING\r\n");
+    loop(3000U, 100U);
+    TEST_ASSERT_EQUAL_STRING("RING\r\n", raw);
+    TEST_ASSERT_EQUAL(ATC_ERR_NONE, atc_stop(&modem));
+    TEST_ASSERT_EQUAL(ATC_ERR_NONE, atc_start(&modem));
+    say("RING\r\n");
+    loop(3000U, 100U);
+    TEST_ASSERT_EQUAL_STRING("RING\r\nRING\r\n", raw);
+    TEST_ASSERT_EQUAL_STRING("", events);
+
+    /* A new start is one with lines. */
+    init_events();
+    say("RING\r\n");
+    loop(3000U, 100U);
     TEST_ASSERT_EQUAL_STRING("RING;", events);
 }
 
@@ -1973,7 +2301,7 @@ static void test_a_handler_that_is_too_slow(void)
     TEST_ASSERT_NULL(strstr(events, "+CMTI: 1"));
 }
 
-/* The interrupt of the DMA not handed on. A circular one goes on all the same. */
+/* The interrupt not handed on. A circular DMA goes on all the same. */
 static void test_without_the_interrupt(void)
 {
     init_events();
@@ -1985,16 +2313,115 @@ static void test_without_the_interrupt(void)
         loop(1000U, 100U);
     }
 
-    if (dma_rx.Init.Mode == DMA_CIRCULAR)
+    /* Anything else stops whenever the line is quiet, and is started again from the loop. */
+    TEST_ASSERT_EQUAL_UINT32(500U, events_len);
+    TEST_ASSERT_EQUAL_UINT32(goes_round() ? 0U : 100U, modem.data.lost);
+}
+
+/* A program that sleeps until the interrupt wakes it, and has nothing else to do that for. */
+static void test_a_loop_that_sleeps(void)
+{
+    init_events();
+
+    for (uint32_t i = 0U; i < 300U; i++)
     {
-        TEST_ASSERT_EQUAL_UINT32(500U, events_len);
+        uint32_t lines    = 1U + random_below(((i % 10U) == 0U) ? 60U : 4U);
+        uint32_t expected = events_len + (lines * 5U);
+
+        for (uint32_t n = 0U; n < lines; n++)
+        {
+            say("RING\r\n");
+        }
+
+        while (events_len < expected)
+        {
+            uint32_t before = woken;
+
+            for (uint32_t us = 0U; (us < 10000U) && (woken == before); us += 10U)
+            {
+                spend(10U);
+            }
+
+            TEST_ASSERT_TRUE(woken != before);
+            (void)atc_process(&modem);
+        }
+
+        TEST_ASSERT_EQUAL_UINT32(expected, events_len);
+        spend(random_below(2000U));
+    }
+
+    TEST_ASSERT_EQUAL_UINT32(0U, modem.data.lost);
+}
+
+/* The last byte of a message and the quiet after it come while no interrupt is let. Often the
+   memory ends right there. */
+static void test_two_interrupts_at_once(void)
+{
+    char text[RING + 1U];
+
+    for (uint32_t order = 0U; order < 2U; order++)
+    {
+        setUp();
+        init_events();
+        dma_first = (order == 0U);
+
+        for (uint32_t i = 0U; i < 200U; i++)
+        {
+            uint32_t len = 8U + random_below(20U);
+            uint32_t end = RING - (coming_in % RING);
+
+            len = ((end >= 8U) && (end <= 60U)) ? end : len;
+            memset(text, 'x', len);
+            memcpy(text, "+CMTI:", 6U);
+            memcpy(&text[len - 2U], "\r\n", 3U);
+            forget();
+            say(text);
+            spend((len - 1U) * CHAR_US);
+            primask = 1U;
+            spend(1U + (CHAR_US * (1U + random_below(3U))));
+            __set_PRIMASK(0U);
+            loop(200U, 50U);
+            text[len - 2U] = ';';
+            text[len - 1U] = '\0';
+            TEST_ASSERT_EQUAL_STRING(text, events);
+        }
+
         TEST_ASSERT_EQUAL_UINT32(0U, modem.data.lost);
     }
-    else
+}
+
+/* The interrupts are off for longer than a byte takes. A DMA does not mind. */
+static void test_an_overrun(void)
+{
+    init_events();
+    say("RING\r\nRING\r\n");
+    spend(3U * CHAR_US);
+    primask = 1U;
+    spend(4U * CHAR_US);
+    __set_PRIMASK(0U);
+    loop(2000U, 100U);
+    TEST_ASSERT_EQUAL_UINT32(by_interrupt() ? 1U : 0U, modem.data.lost);
+    forget();
+    say("\r\nRING\r\n");
+    loop(2000U, 100U);
+    TEST_ASSERT_EQUAL_STRING("RING;", events);
+    TEST_ASSERT_EQUAL_UINT32(by_interrupt() ? 1U : 0U, modem.data.lost);
+}
+
+/* The line goes quiet while the HAL begins to send, and has its handle locked. */
+static void test_quiet_while_it_sends(void)
+{
+    for (uint32_t before = 0U; before < 12U; before++)
     {
-        /* It stops at the end of the memory, and is started again from the loop. */
-        TEST_ASSERT_EQUAL_UINT32(4U, modem.data.lost);
-        TEST_ASSERT_TRUE(events_len >= 440U);
+        setUp();
+        init_events();
+        say("RING\r\n");
+        spend((7U * CHAR_US) - before);
+        TEST_ASSERT_EQUAL(ATC_ERR_NONE, atc_write(&modem, "x"));
+        say("RING\r\n");
+        loop(2000U, 100U);
+        TEST_ASSERT_EQUAL_STRING("RING;RING;", events);
+        TEST_ASSERT_EQUAL_UINT32(0U, modem.data.lost);
     }
 }
 
@@ -2024,10 +2451,9 @@ static void test_a_reception_that_stopped(void)
     TEST_ASSERT_EQUAL_UINT32(2U, modem.data.lost);
 
     /* In an interrupt with the others off, they stay off. */
-    uart.RxState   = HAL_UART_STATE_READY;
-    dma_rx.Counter = 0U;
-    primask        = 1U;
-    atc_irq(&modem);
+    uart.RxState = HAL_UART_STATE_READY;
+    primask      = 1U;
+    atc_irq(&modem, 1U);
     TEST_ASSERT_EQUAL_UINT32(1U, primask);
     TEST_ASSERT_EQUAL_HEX32(HAL_UART_STATE_BUSY_RX, uart.RxState);
     primask = 0U;
@@ -2041,7 +2467,7 @@ static void test_noise(void)
     {
         say_byte(0xF0U, 0U);
         coming_noisy[coming_in - 1U] = true;
-        say("RING\r\n");
+        say("\r\nRING\r\n");
         loop(1000U, 100U);
     }
 
@@ -2087,6 +2513,7 @@ static void call_everything(void)
     TEST_ASSERT_EQUAL(ATC_ERR_BUSY, atc_process(&modem));
     TEST_ASSERT_EQUAL(ATC_ERR_BUSY, atc_stop(&modem));
     TEST_ASSERT_EQUAL(ATC_ERR_INVALID, atc_start(&modem));
+    TEST_ASSERT_EQUAL(ATC_ERR_BUSY, atc_raw(&modem, on_any));
     TEST_ASSERT_EQUAL(job ? ATC_ERR_BUSY : ATC_ERR_NONE, atc_write(&modem, "!"));
 }
 
@@ -2129,10 +2556,11 @@ static void test_a_device_that_answers(void)
     static const atc_event_t slave[] = {
         { "AT+LED=<state>", on_led },
         { "<any>", on_unknown },
+        { NULL, NULL },
     };
 
     init();
-    atc_set_events(&modem, slave, (uint16_t)COUNT(slave));
+    atc_set_events(&modem, slave);
     say("AT+LED=1\r");
     loop(5000U, 100U);
     say("AT+LED=7\r\n");
@@ -2487,7 +2915,7 @@ int main(void)
 {
     UNITY_BEGIN();
 
-    for (config = 0U; config < 4U; config++)
+    for (config = 0U; config < 6U; config++)
     {
         RUN_TEST(test_null_pointers);
         RUN_TEST(test_init_looks_at_what_it_is_given);
@@ -2520,10 +2948,17 @@ int main(void)
         RUN_TEST(test_bytes_that_begin_with_a_line_end);
         RUN_TEST(test_raw_bytes_during_a_command);
         RUN_TEST(test_a_length_that_is_wrong);
+        RUN_TEST(test_a_wire);
+        RUN_TEST(test_a_wire_from_the_middle);
+        RUN_TEST(test_a_wire_with_a_hole);
         RUN_TEST(test_a_loop_that_comes_too_late);
         RUN_TEST(test_an_answer_with_a_hole);
         RUN_TEST(test_a_handler_that_is_too_slow);
         RUN_TEST(test_without_the_interrupt);
+        RUN_TEST(test_a_loop_that_sleeps);
+        RUN_TEST(test_two_interrupts_at_once);
+        RUN_TEST(test_an_overrun);
+        RUN_TEST(test_quiet_while_it_sends);
         RUN_TEST(test_a_reception_that_stopped);
         RUN_TEST(test_noise);
         RUN_TEST(test_the_end_of_the_memory_at_any_time);

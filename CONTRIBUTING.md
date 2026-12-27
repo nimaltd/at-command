@@ -24,9 +24,9 @@ below.
    python test/run_tests.py
    ```
 
-   Every test runs four times, for each kind of DMA with an RTOS and without. There is
-   no build per RTOS: atc reaches the RTOS only through osal, and osal's own tests cover
-   each one.
+   Every test runs six times, for each way to receive and to send, with an RTOS and
+   without, and all of it once more with an older HAL. There is no build per RTOS: atc
+   reaches the RTOS only through osal, and osal's own tests cover each one.
 
 3. Match the existing code style. The short version: 4 spaces and no tabs, Allman
    braces, `snake_case`, every file scope name prefixed with `atc_`, a Doxygen

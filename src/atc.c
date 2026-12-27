@@ -45,6 +45,9 @@
 #define ATC_LEN_LEN             5U
 #define ATC_NO_LEN              0xFFFFFFFFU
 
+/* So many raw bytes come in atc_raw(). It is never counted down. */
+#define ATC_ENDLESS             0xFFFFFFFFU
+
 /* The lines that end a command as failed, whatever it expects. The last is ESP-AT's:
    it still does the command before, and has dropped this one. */
 #define ATC_FAILED              "ERROR|ERROR:|+CME ERROR:|+CMS ERROR:|busy "
@@ -100,9 +103,12 @@ static bool       atc_claim(atc_t *handle);
 static bool       atc_claim_wait(atc_t *handle);
 static bool       atc_reserve(atc_t *handle, atc_step_t step);
 static void       atc_reset(atc_t *handle);
-static void       atc_listen(atc_t *handle);
+static void       atc_listen(atc_t *handle, uint16_t from);
+static bool       atc_full(const atc_t *handle, uint16_t size);
 static uint32_t   atc_look(atc_t *handle);
+static void       atc_drop(atc_t *handle);
 static void       atc_consume(atc_t *handle, uint32_t count);
+static void       atc_trace(atc_t *handle);
 static bool       atc_transmit(atc_t *handle, const void *data, size_t len);
 static uint32_t   atc_time(const atc_t *handle, size_t len);
 static void       atc_pass(atc_t *handle);
@@ -137,8 +143,8 @@ static bool       atc_match(const char *pattern, const char *line, bool ended, u
  * @brief Set up a UART for AT commands, and start to receive into memory.
  *
  * @param[out] handle  Handle to set up.
- * @param[in]  huart   A UART for this alone, set up by CubeMX, with a DMA on its receive and its global
- *                     interrupt on. With a DMA on its transmit as well, in Normal mode, that sends.
+ * @param[in]  huart   A UART for this alone, set up by CubeMX, with its global interrupt on. A DMA on
+ *                     its receive or its transmit is used. The one that sends is in Normal mode.
  * @param[out] memory  Room for what comes in, where the DMA can write. It must stay, as a global does.
  * @param[in]  size    Its size in bytes, ATC_SIZE_MIN at least.
  * @return ATC_ERR_NONE, ATC_ERR_INVALID for a UART or a size that does not fit, or ATC_ERR_MUTEX.
@@ -161,7 +167,7 @@ atc_err_t atc_init(atc_t *handle, UART_HandleTypeDef *huart, uint8_t *memory, ui
     {
         /* No baud rate: CubeMX's init comes later. A transmit DMA that goes round and
            round would send a command over and over. */
-        if ((size < ATC_SIZE_MIN) || (huart->Init.BaudRate == 0U) || (huart->hdmarx == NULL) ||
+        if ((size < ATC_SIZE_MIN) || (huart->Init.BaudRate == 0U) ||
             ((huart->hdmatx != NULL) && (huart->hdmatx->Init.Mode != DMA_NORMAL)))
         {
             break;
@@ -186,6 +192,7 @@ atc_err_t atc_init(atc_t *handle, UART_HandleTypeDef *huart, uint8_t *memory, ui
         handle->priv.step        = (uint8_t)ATC_STEP_IDLE;
         handle->priv.waited      = false;
         handle->priv.result      = ATC_ERR_NONE;
+        handle->priv.left        = 0U;
         handle->priv.huart       = huart;
 
         atc_reset(handle);
@@ -198,7 +205,7 @@ atc_err_t atc_init(atc_t *handle, UART_HandleTypeDef *huart, uint8_t *memory, ui
 
 /*****************************************************************************************************/
 /**
- * @brief Stop to receive, before the STM32 sleeps or the UART gets another baud rate.
+ * @brief Stop to receive, before Stop mode, or before the UART gets another baud rate.
  *
  * @param[in,out] handle  Handle from atc_init().
  * @return ATC_ERR_NONE, ATC_ERR_INVALID without an init or when it is stopped already, or ATC_ERR_BUSY
@@ -236,7 +243,7 @@ atc_err_t atc_stop(atc_t *handle)
 
 /*****************************************************************************************************/
 /**
- * @brief Receive again after atc_stop(). The table of events is still there.
+ * @brief Receive again after atc_stop(). The table of events is still there, and so is atc_raw().
  *
  * @param[in,out] handle  Handle from atc_init().
  * @return ATC_ERR_NONE, or ATC_ERR_INVALID without an init or when it was not stopped.
@@ -261,13 +268,22 @@ atc_err_t atc_start(atc_t *handle)
  * @brief Say who gets the lines the module sends by itself. The first row that fits gets a line.
  *
  * @param[in,out] handle  Handle from atc_init().
- * @param[in]     events  The table. It must stay, as a const global does. NULL for none.
- * @param[in]     count   Its rows, sizeof(events) / sizeof(events[0]).
+ * @param[in]     events  The table, with { NULL, NULL } as its last row. It must stay, as a const
+ *                        global does. NULL for none.
  */
-void atc_set_events(atc_t *handle, const atc_event_t *events, uint16_t count)
+void atc_set_events(atc_t *handle, const atc_event_t *events)
 {
+    uint16_t count = 0U;
+
     assert_param(handle != NULL);
-    assert_param((events != NULL) || (count == 0U));
+
+    /* Counted once, here. A table without its last row fails at this call, and not at some line
+       that comes an hour later. */
+    while ((events != NULL) && (events[count].pattern != NULL))
+    {
+        assert_param(events[count].handler != NULL);
+        count++;
+    }
 
     handle->priv.events      = events;
     handle->priv.event_count = count;
@@ -275,24 +291,34 @@ void atc_set_events(atc_t *handle, const atc_event_t *events, uint16_t count)
 
 /*****************************************************************************************************/
 /**
- * @brief Keep the receiver going. Call it from HAL_UART_RxCpltCallback().
+ * @brief Keep the receiver going. Call it from HAL_UARTEx_RxEventCallback().
  *
  * @param[in,out] handle  Handle from atc_init().
+ * @param[in]     size    What the callback was given.
  */
-void atc_irq(atc_t *handle)
+void atc_irq(atc_t *handle, uint16_t size)
 {
+    uint16_t next = 0U;
+
     assert_param(handle != NULL);
 
     if (handle->priv.ready)
     {
-        /* The DMA came to the end of its memory. Counted, so a reader that comes too late
-           finds out. */
-        handle->priv.laps++;
+        if (atc_full(handle, size))
+        {
+            /* Counted, so a reader that comes too late finds out. */
+            handle->priv.laps++;
+        }
+        else
+        {
+            next = handle->priv.begin + size;
+        }
 
-        /* A circular DMA goes on by itself. One in Normal mode has stopped. */
+        /* A circular DMA goes on by itself. Anything else has stopped, at the end or because
+           the line went quiet, and goes on from there. */
         if (handle->priv.huart->RxState != HAL_UART_STATE_BUSY_RX)
         {
-            atc_listen(handle);
+            atc_listen(handle, next);
         }
     }
 }
@@ -433,19 +459,38 @@ atc_err_t atc_process(atc_t *handle)
  */
 atc_err_t atc_write(atc_t *handle, const char *text)
 {
+    size_t len;
+
+    assert_param(text != NULL);
+
+    len = strlen(text);
+
+    /* Too long becomes nothing, and that is refused. */
+    return atc_write_data(handle, text, (len <= UINT16_MAX) ? (uint16_t)len : 0U);
+}
+
+/*****************************************************************************************************/
+/**
+ * @brief Send bytes as they are, and wait for nothing but their end. Also from a handler. Not from an
+ *        interrupt.
+ *
+ * @param[in,out] handle  Handle from atc_init().
+ * @param[in]     data    The bytes.
+ * @param[in]     len     How many, 1 at least.
+ * @return ATC_ERR_NONE, ATC_ERR_INVALID, ATC_ERR_BUSY while a command runs, or ATC_ERR_UART.
+ */
+atc_err_t atc_write_data(atc_t *handle, const void *data, uint16_t len)
+{
     atc_err_t err = ATC_ERR_INVALID;
-    size_t    len;
     uint32_t  start;
 
     assert_param(handle != NULL);
-    assert_param(text != NULL);
+    assert_param(data != NULL);
 
     /* Runs once. A check that fails breaks out to the one return at the end. */
     do
     {
-        len = strlen(text);
-
-        if (!handle->priv.ready || (len == 0U) || (len > UINT16_MAX))
+        if (!handle->priv.ready || (len == 0U))
         {
             break;
         }
@@ -458,9 +503,9 @@ atc_err_t atc_write(atc_t *handle, const char *text)
 
         /* No break from here on: the transmitter is taken, and is given back below. */
         start = HAL_GetTick();
-        err   = atc_transmit(handle, text, len) ? ATC_ERR_NONE : ATC_ERR_UART;
+        err   = atc_transmit(handle, data, len) ? ATC_ERR_NONE : ATC_ERR_UART;
 
-        /* The text is the caller's, and has to stay until the last byte is out. */
+        /* The bytes are the caller's, and have to stay until the last one is out. */
         while ((err == ATC_ERR_NONE) && (handle->priv.huart->gState != HAL_UART_STATE_READY))
         {
             osal_pause();
@@ -475,6 +520,49 @@ atc_err_t atc_write(atc_t *handle, const char *text)
         handle->priv.step = (uint8_t)ATC_STEP_IDLE;
     }
     while (false);
+
+    return err;
+}
+
+/*****************************************************************************************************/
+/**
+ * @brief Give every byte that comes to one handler as it is, for a module that is no more than a wire.
+ *        Commands are refused meanwhile. Not from an interrupt, nor from a handler.
+ *
+ * @param[in,out] handle   Handle from atc_init().
+ * @param[in]     handler  Who gets them. NULL to read lines again.
+ * @return ATC_ERR_NONE, ATC_ERR_INVALID without an init, or ATC_ERR_BUSY while a command runs.
+ */
+atc_err_t atc_raw(atc_t *handle, atc_handler_t handler)
+{
+    atc_err_t err = ATC_ERR_BUSY;
+
+    assert_param(handle != NULL);
+
+    if (atc_claim_wait(handle))
+    {
+        if (!handle->priv.ready)
+        {
+            err = ATC_ERR_INVALID;
+        }
+        else if (handle->priv.step < (uint8_t)ATC_STEP_COMMAND)
+        {
+            /* What has come and nobody has read is the handler's too: the first bytes may be
+               right behind the CONNECT. */
+            handle->priv.line[0]  = '\0';
+            handle->priv.line_len = 0U;
+            handle->priv.offset   = 0U;
+            handle->priv.reader   = handler;
+            handle->priv.left     = (handler != NULL) ? ATC_ENDLESS : 0U;
+            err                   = ATC_ERR_NONE;
+        }
+        else
+        {
+            /* A command runs. */
+        }
+
+        handle->priv.claimed = false;
+    }
 
     return err;
 }
@@ -609,6 +697,10 @@ static atc_err_t atc_begin(atc_t *handle, const atc_job_t *job, bool waited)
     if (!handle->priv.ready)
     {
         err = ATC_ERR_INVALID;
+    }
+    else if (handle->priv.left == ATC_ENDLESS)
+    {
+        /* The answer would go to the handler of atc_raw(). */
     }
     else if (atc_reserve(handle, ATC_STEP_COMMAND))
     {
@@ -817,55 +909,108 @@ static void atc_reset(atc_t *handle)
 {
     handle->priv.head      = 0U;
     handle->priv.tail      = 0U;
-    handle->priv.unread    = 0U;
     handle->priv.laps      = 0U;
     handle->priv.laps_seen = 0U;
-    handle->priv.line_len  = 0U;
-    handle->priv.left      = 0U;
+    atc_drop(handle);
 
-    /* Before the first byte: the interrupt of a full ring looks at it. */
+    /* Before the first byte: the interrupt looks at it. */
     handle->priv.ready = true;
-    atc_listen(handle);
+    atc_listen(handle, 0U);
 }
 
 /*****************************************************************************************************/
 /**
- * @brief Let the DMA receive from the start of the ring. Also from the interrupt.
+ * @brief Receive into the ring, by DMA when the UART has one for it. Also from the interrupt.
  *
  * @param[in,out] handle  Handle with its UART free to receive.
+ * @param[in]     from    Where in the ring to begin.
  */
-static void atc_listen(atc_t *handle)
+static void atc_listen(atc_t *handle, uint16_t from)
 {
-    uint32_t primask;
+    UART_HandleTypeDef *huart = handle->priv.huart;
+    uint8_t            *ring  = &handle->priv.ring[from];
+    uint16_t           half   = handle->priv.ring_size / 2U;
+    uint16_t           room;
+    uint32_t           primask;
+
+    /* A DMA tells when it is half way, and wakes a program that sleeps. Without one nothing
+       does, so there it is two receptions, each of half the ring. */
+    handle->priv.begin = from;
+    handle->priv.end   = ((huart->hdmarx == NULL) && (from < half)) ? half : handle->priv.ring_size;
+    room               = handle->priv.end - from;
 
     /* Refused, the reception stays stopped, and atc_look() tries again. */
-    (void)HAL_UART_Receive_DMA(handle->priv.huart, handle->priv.ring, handle->priv.ring_size);
+    if (huart->hdmarx != NULL)
+    {
+        (void)HAL_UARTEx_ReceiveToIdle_DMA(huart, ring, room);
+    }
+    else
+    {
+        (void)HAL_UARTEx_ReceiveToIdle_IT(huart, ring, room);
+    }
 
     /* With these on, the HAL ends a reception by DMA at the first byte with some noise on it.
        A module that powers up makes noise, and has to be heard after it. The transmitter's
        interrupt changes the same registers, so it has to wait. */
     primask = __get_PRIMASK();
     __disable_irq();
-    __HAL_UART_DISABLE_IT(handle->priv.huart, UART_IT_PE);
-    __HAL_UART_DISABLE_IT(handle->priv.huart, UART_IT_ERR);
+    __HAL_UART_DISABLE_IT(huart, UART_IT_PE);
+    __HAL_UART_DISABLE_IT(huart, UART_IT_ERR);
     __set_PRIMASK(primask);
 }
 
 /*****************************************************************************************************/
 /**
- * @brief See how far the DMA has come, and whether it has written over bytes nobody has read.
+ * @brief See whether an event of the HAL is the one at the end of the ring.
+ *
+ * @param[in] handle  Handle from atc_init().
+ * @param[in] size    What the callback was given.
+ * @return true when it is, false half way or on a line that went quiet.
+ */
+static bool atc_full(const atc_t *handle, uint16_t size)
+{
+    bool full = (size == (handle->priv.ring_size - handle->priv.begin));
+
+#ifdef HAL_UART_RXEVENT_TC
+    /* With a DMA this HAL needs more than the size. A line that goes quiet right at the end
+       gives the full one a second time, and a DMA that has gone on by now makes it a small
+       one. An older HAL does neither. */
+    if (handle->priv.huart->hdmarx != NULL)
+    {
+        full = (handle->priv.huart->RxEventType == HAL_UART_RXEVENT_TC);
+    }
+#endif
+
+    return full;
+}
+
+/*****************************************************************************************************/
+/**
+ * @brief See how far the reception has come, and whether it has written over bytes nobody has read.
  *
  * @param[in,out] handle  Handle that the caller has claimed.
  * @return The bytes to read. 0 after a loss, and what was there is dropped.
  */
 static uint32_t atc_look(atc_t *handle)
 {
+    const UART_HandleTypeDef *huart = handle->priv.huart;
+    uint32_t                 laps;
+    uint16_t                 left;
+    uint16_t                 head;
+    bool                     stopped;
+    uint32_t                 primask = __get_PRIMASK();
+
+    /* All of one moment: atc_irq() begins the next reception, and changes every one of them. */
+    __disable_irq();
+
     /* The laps first. If the DMA starts over in between, that is a lap this knows of and the
        count does not yet, which is no loss. The other way round it would look like one. */
-    uint32_t laps    = handle->priv.laps;
-    bool     stopped = (handle->priv.huart->RxState != HAL_UART_STATE_BUSY_RX);
-    uint16_t left    = (uint16_t)__HAL_DMA_GET_COUNTER(handle->priv.huart->hdmarx);
-    uint16_t head    = handle->priv.ring_size - left;
+    laps    = handle->priv.laps;
+    stopped = (huart->RxState != HAL_UART_STATE_BUSY_RX);
+    left    = (huart->hdmarx != NULL) ? (uint16_t)__HAL_DMA_GET_COUNTER(huart->hdmarx)
+                                      : huart->RxXferCount;
+    head    = handle->priv.end - left;
+    __set_PRIMASK(primask);
 
     if (head < handle->priv.head)
     {
@@ -885,20 +1030,37 @@ static uint32_t atc_look(atc_t *handle)
 
         /* The hole may be anywhere, so nothing half read is worth keeping. */
         handle->priv.laps_seen = laps;
-        handle->priv.unread    = 0U;
         handle->priv.tail      = (head < handle->priv.ring_size) ? head : 0U;
-        handle->priv.line_len  = 0U;
-        handle->priv.left      = 0U;
+        atc_drop(handle);
 
         if (stopped)
         {
             handle->priv.head = 0U;
             handle->priv.tail = 0U;
-            atc_listen(handle);
+            atc_listen(handle, 0U);
         }
     }
 
     return handle->priv.unread;
+}
+
+/*****************************************************************************************************/
+/**
+ * @brief Forget what was not read, and what was half read.
+ *
+ * @param[in,out] handle  Handle that the caller has claimed, or that is not ready.
+ */
+static void atc_drop(atc_t *handle)
+{
+    handle->priv.unread   = 0U;
+    handle->priv.traced   = 0U;
+    handle->priv.line_len = 0U;
+
+    /* A count of raw bytes is wrong now. atc_raw() has none, and goes on. */
+    if (handle->priv.left != ATC_ENDLESS)
+    {
+        handle->priv.left = 0U;
+    }
 }
 
 /*****************************************************************************************************/
@@ -911,12 +1073,42 @@ static uint32_t atc_look(atc_t *handle)
 static void atc_consume(atc_t *handle, uint32_t count)
 {
     handle->priv.unread -= count;
+    handle->priv.traced -= count;
     handle->priv.tail   += (uint16_t)count;
 
     if (handle->priv.tail == handle->priv.ring_size)
     {
         handle->priv.tail = 0U;
     }
+}
+
+/*****************************************************************************************************/
+/**
+ * @brief Show what has come in since the last time.
+ *
+ * @param[in,out] handle  Handle that the caller has claimed.
+ */
+static void atc_trace(atc_t *handle)
+{
+    uint32_t size  = handle->priv.ring_size;
+    uint32_t count = handle->priv.unread - handle->priv.traced;
+    uint32_t from  = (handle->priv.tail + handle->priv.traced) % size;
+    uint32_t first = size - from;
+
+    /* Around the end of the ring it is two pieces. */
+    first = (count < first) ? count : first;
+
+    if (first > 0U)
+    {
+        atc_trace_cb(handle, false, &handle->priv.ring[from], (uint16_t)first);
+    }
+
+    if (count > first)
+    {
+        atc_trace_cb(handle, false, handle->priv.ring, (uint16_t)(count - first));
+    }
+
+    handle->priv.traced = handle->priv.unread;
 }
 
 /*****************************************************************************************************/
@@ -932,8 +1124,14 @@ static bool atc_transmit(atc_t *handle, const void *data, size_t len)
 {
     UART_HandleTypeDef *huart = handle->priv.huart;
     HAL_StatusTypeDef  status;
+    uint32_t           primask;
 
     atc_trace_cb(handle, true, data, (uint16_t)len);
+
+    /* Older versions of the HAL lock the handle while they begin to send, and refuse to
+       receive meanwhile. atc_irq() may not come in between. */
+    primask = __get_PRIMASK();
+    __disable_irq();
 
     /* Older versions of the HAL take no const, but only read them all the same. */
     if (huart->hdmatx != NULL)
@@ -944,6 +1142,8 @@ static bool atc_transmit(atc_t *handle, const void *data, size_t len)
     {
         status = HAL_UART_Transmit_IT(huart, (uint8_t *)data, (uint16_t)len);
     }
+
+    __set_PRIMASK(primask);
 
     return (status == HAL_OK);
 }
@@ -972,22 +1172,12 @@ static void atc_pass(atc_t *handle)
     /* In this order: every byte seen here came before the look at the transmitter. So a line
        that is read while the command still goes out cannot be its answer. */
     uint32_t count = atc_look(handle);
-    uint32_t first = (uint32_t)handle->priv.ring_size - handle->priv.tail;
     uint32_t taken;
+    bool     running;
 
     atc_sent(handle);
-
-    /* Around the end of the ring it is two pieces. */
-    if (count > 0U)
-    {
-        first = (count < first) ? count : first;
-        atc_trace_cb(handle, false, &handle->priv.ring[handle->priv.tail], (uint16_t)first);
-    }
-
-    if (count > first)
-    {
-        atc_trace_cb(handle, false, handle->priv.ring, (uint16_t)(count - first));
-    }
+    atc_trace(handle);
+    running = (handle->priv.step >= (uint8_t)ATC_STEP_COMMAND);
 
     /* Only what was there at the start, so a line that never rests keeps nobody here. */
     while (count > 0U)
@@ -995,8 +1185,9 @@ static void atc_pass(atc_t *handle)
         taken = (handle->priv.left > 0U) ? atc_bytes(handle, count) : atc_text(handle, count);
         count -= taken;
 
-        /* A handler may have taken so long that the rest is written over. */
-        if (atc_look(handle) < count)
+        /* A handler may have taken so long that the rest is written over. And what is behind
+           the end of a command is for the next pass: after CONNECT it may be for atc_raw(). */
+        if ((atc_look(handle) < count) || (running && (handle->priv.step < (uint8_t)ATC_STEP_COMMAND)))
         {
             count = 0U;
         }
@@ -1124,7 +1315,7 @@ static uint32_t atc_text(atc_t *handle, uint32_t count)
  *
  * @param[in,out] handle  Handle that the caller has claimed.
  * @param[in]     c       The character.
- * @return true when it ended a line, or what is in front of raw bytes.
+ * @return true when it ended a line, a command, or what is in front of raw bytes.
  */
 static bool atc_char(atc_t *handle, char c)
 {
@@ -1132,17 +1323,15 @@ static bool atc_char(atc_t *handle, char c)
 
     if ((c == '\r') || (c == '\n'))
     {
+        /* Raw bytes behind this line begin after the '\n' that comes with a '\r'. */
+        handle->priv.skip = (c == '\r');
+
         /* A line has an end in front of it as well, so most of them end nothing. */
         if (handle->priv.line_len > 0U)
         {
             ended = true;
 
-            if (atc_header(handle, true))
-            {
-                /* The bytes begin after the '\n' that comes with this one. */
-                handle->priv.skip = (c == '\r');
-            }
-            else
+            if (!atc_header(handle, true))
             {
                 atc_line(handle);
             }
@@ -1153,6 +1342,14 @@ static bool atc_char(atc_t *handle, char c)
     {
         /* A prompt has no end of its own. */
         atc_prompted(handle);
+    }
+    else if ((handle->priv.line_len == 0U) && (handle->priv.step == (uint8_t)ATC_STEP_ANSWER) &&
+             (c == '>') && (strcmp(handle->priv.job.expect, ">") == 0))
+    {
+        /* Expected by itself: every byte from here on goes through, both ways. */
+        handle->priv.skip = false;
+        ended             = true;
+        atc_end(handle, ATC_ERR_NONE);
     }
     else if ((c == '\0') || ((c == ' ') && (handle->priv.line_len == 0U)))
     {
@@ -1200,7 +1397,7 @@ static uint32_t atc_bytes(atc_t *handle, uint32_t count)
         taken = (count < taken) ? count : taken;
         taken = (handle->priv.left < taken) ? handle->priv.left : taken;
 
-        handle->priv.left -= taken;
+        handle->priv.left -= (handle->priv.left != ATC_ENDLESS) ? taken : 0U;
         atc_hand(handle, handle->priv.reader, &handle->priv.ring[handle->priv.tail], (uint16_t)taken);
         handle->priv.offset += taken;
 
