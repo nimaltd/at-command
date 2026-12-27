@@ -1,12 +1,12 @@
-# 📡 atc
+# 📡 at-command
 
-[![CI](https://github.com/nimaltd/atc/actions/workflows/ci.yml/badge.svg)](https://github.com/nimaltd/atc/actions/workflows/ci.yml)
-[![Stars](https://img.shields.io/github/stars/nimaltd/atc?style=social)](https://github.com/nimaltd/atc)
+[![CI](https://github.com/nimaltd/at-command/actions/workflows/ci.yml/badge.svg)](https://github.com/nimaltd/at-command/actions/workflows/ci.yml)
+[![Stars](https://img.shields.io/github/stars/nimaltd/at-command?style=social)](https://github.com/nimaltd/at-command)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE.md)
 
 AT commands for modems, WiFi and Bluetooth modules, written in C for the STM32 HAL.
 
-It sends a command, waits for the answer you name and hands it to you. What the module sends by itself in between, an SMS, a call or a packet from the network, goes to a function of yours, and none of it is thrown away. It works with any module that answers in lines: SIM800, SIM7600, Quectel, ESP8266, ESP32, HC-05 and most others. The same library makes your STM32 a device that takes AT commands. It runs on any STM32 family, bare metal or with an RTOS.
+It sends a command, waits for the answer you name and hands it to you. What the module sends by itself in between, an SMS, a call or a packet from the network, goes to a function of yours, and none of it is thrown away. It works with any module that answers in lines: SIM800, SIM7600, Quectel, ESP8266, ESP32, HC-05 and most others. The same library makes your STM32 a device that takes AT commands. It runs on any STM32 family, bare metal or with an RTOS. The functions begin with `atc_`.
 
 ---
 
@@ -54,20 +54,20 @@ Get it once per machine from [its releases page](https://github.com/nimaltd/libN
 Then, from the root of your STM32 project:
 
 ```bash
-libnima nimaltd/atc
+libnima nimaltd/at-command
 ```
 
 atc waits and locks through [osal](https://github.com/nimaltd/osal), so with an RTOS the wait sleeps and other threads run. libNIMA puts osal in first, and asks for its folder like any library. If another library already brought osal into your project, that copy is kept and nothing is asked.
 
 ### From a downloaded zip
 
-Downloaded this repository with **Code**, **Download ZIP**? Give libNIMA the zip in place of `nimaltd/atc`, with no need to unpack it:
+Downloaded this repository with **Code**, **Download ZIP**? Give libNIMA the zip in place of `nimaltd/at-command`, with no need to unpack it:
 
 ```bash
-libnima D:/Downloads/atc-main.zip
+libnima D:/Downloads/at-command-main.zip
 ```
 
-Only the files the library needs are copied into your project, and the zip is left alone. An unpacked folder works the same way. On a machine with no internet, give it the osal zip as well, `libnima D:/Downloads/atc-main.zip D:/Downloads/osal-main.zip`, so it does not try to fetch osal. [libNIMA's README](https://github.com/nimaltd/libNIMA#using-it) has every option, and how to install on a machine with no internet at all.
+Only the files the library needs are copied into your project, and the zip is left alone. An unpacked folder works the same way. On a machine with no internet, give it the osal zip as well, `libnima D:/Downloads/at-command-main.zip D:/Downloads/osal-main.zip`, so it does not try to fetch osal. [libNIMA's README](https://github.com/nimaltd/libNIMA#using-it) has every option, and how to install on a machine with no internet at all.
 
 ### Updating, and pinning a version
 
@@ -76,7 +76,7 @@ Run the same command again. Every file is replaced, and one you changed is saved
 By default you get the newest code on `main`. To hold a project on one version, add `--ref` with a commit:
 
 ```bash
-libnima nimaltd/atc --ref 06c8f64
+libnima nimaltd/at-command --ref 06c8f64
 ```
 
 ### Or copy the files in by hand
@@ -91,7 +91,7 @@ If you keep this repository as a submodule rather than installing it:
 
 ```cmake
 add_subdirectory(osal)     # atc needs it, and links it for you
-add_subdirectory(atc)
+add_subdirectory(at-command)
 target_link_libraries(${CMAKE_PROJECT_NAME} nimaltd::atc)
 ```
 
@@ -552,7 +552,7 @@ ctest --test-dir test/build --output-on-failure
 
 ## ⬆️ Coming from version 4
 
-Version 4 is kept as the release [4.3.0](https://github.com/nimaltd/atc/releases/tag/4.3.0), for a project that stays on it. The CubeMX pack and [this video](https://www.youtube.com/watch?v=Wz_oWqmAEo8) are about version 4 too.
+Version 4 is kept as the release [4.3.0](https://github.com/nimaltd/at-command/releases/tag/4.3.0), for a project that stays on it. The CubeMX pack and [this video](https://www.youtube.com/watch?v=Wz_oWqmAEo8) are about version 4 too.
 
 | Was | Is now |
 |---|---|

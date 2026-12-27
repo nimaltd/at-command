@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.16)
 # For a CMake project that does not use libnima. In your CMakeLists.txt:
 #
 #   add_subdirectory(osal)
-#   add_subdirectory(atc)
+#   add_subdirectory(at-command)
 #   target_link_libraries(${CMAKE_PROJECT_NAME} nimaltd::atc)
 #
 # INTERFACE on purpose, the same kind of target libnima writes: atc.c is

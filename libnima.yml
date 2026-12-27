@@ -8,7 +8,7 @@ name: atc
 version: 5.0.0
 version_header: src/atc_version.h
 description: AT commands on a UART for modems, WiFi and Bluetooth modules, by DMA or interrupt, without malloc, on the STM32 HAL
-repository: https://github.com/nimaltd/atc
+repository: https://github.com/nimaltd/at-command
 license: Apache-2.0
 
 # The projects it is installed into: STM32, made by CubeMX.
