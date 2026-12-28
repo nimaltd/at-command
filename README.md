@@ -76,7 +76,7 @@ Run the same command again. Every file is replaced, and one you changed is saved
 By default you get the newest code on `main`. To hold a project on one version, add `--ref` with a commit:
 
 ```bash
-libnima nimaltd/at-command --ref bbae7be
+libnima nimaltd/at-command --ref 8b7176a
 ```
 
 ### Or copy the files in by hand
