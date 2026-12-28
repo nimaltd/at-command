@@ -46,6 +46,8 @@ call with its new one, under "Coming from version 4".
 - Data with a zero in it was cut there, and data with `OK` in it ended a command.
 - `ATC_DeInit()` did not give the transmit buffer back.
 - It did not compile with ThreadX.
+- In the first days of 5.0.0, `atc_command()` could wait for ever: when the command was
+  refused at once, and another thread began `atc_write()` at that very moment.
 
 ## [4.3.0] - 2025-02-25
 

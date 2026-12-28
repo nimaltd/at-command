@@ -233,4 +233,11 @@ void uart_disable_it(UART_HandleTypeDef *huart, uint32_t it);
  */
 uint32_t dma_counter(const DMA_HandleTypeDef *hdma);
 
+/*****************************************************************************************************/
+/**
+ * @brief Comes right when a command has ended, where another thread that gets in would hurt most.
+ */
+void atc_test_hook(void);
+#define ATC_TEST_HOOK()         atc_test_hook()
+
 #endif /* MAIN_H */

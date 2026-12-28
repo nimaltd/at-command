@@ -65,6 +65,12 @@
 /* What bytes on their way out get beyond their time on the wire, for a flow control. */
 #define ATC_WRITE_MS            1000U
 
+/* A place for the tests to play another thread that gets in right when a command has ended.
+   Nothing is generated unless the tests define it. */
+#ifndef ATC_TEST_HOOK
+#define ATC_TEST_HOOK()         do { } while (0)
+#endif
+
 /*
  * ****************************************************************************************************
  * Types
@@ -745,7 +751,8 @@ static atc_err_t atc_begin(atc_t *handle, const atc_job_t *job, bool waited)
             /* It is on its way out. */
         }
 
-        err = (handle->priv.step == (uint8_t)ATC_STEP_IDLE) ? handle->priv.result : ATC_ERR_NONE;
+        /* Not a look for idle: after atc_end(), atc_write() in another thread may have begun. */
+        err = (handle->priv.step < (uint8_t)ATC_STEP_COMMAND) ? handle->priv.result : ATC_ERR_NONE;
     }
     else
     {
@@ -829,6 +836,8 @@ static void atc_end(atc_t *handle, atc_err_t result)
     handle->priv.result = err;
     handle->priv.waited = false;
     handle->priv.step   = (uint8_t)ATC_STEP_IDLE;
+
+    ATC_TEST_HOOK();
 }
 
 /*****************************************************************************************************/

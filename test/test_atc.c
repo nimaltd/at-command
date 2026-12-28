@@ -151,6 +151,7 @@ static osal_err_t lock_answer;
 static uint32_t   pauses;
 static void       (*other_thread)(void);
 static void       (*on_lock)(void);  /* What happened while a call waited for the mutex. */
+static bool       write_begins;      /* Another thread does, right when a command ends.  */
 
 static jmp_buf  assert_jump;
 static bool     assert_expected;
@@ -280,6 +281,16 @@ void osal_mutex_unlock(osal_mutex_t *mutex)
     TEST_ASSERT_EQUAL_PTR(&modem.priv.mutex, mutex);
     TEST_ASSERT_TRUE(mutex_held);
     mutex_held = false;
+}
+
+/* The other thread has the transmitter from here on, and sleeps until its text is out. */
+void atc_test_hook(void)
+{
+    if (write_begins)
+    {
+        TEST_ASSERT_EQUAL_UINT8(0U, modem.priv.step);
+        modem.priv.step = 1U;
+    }
 }
 
 /*
@@ -946,6 +957,7 @@ void setUp(void)
     pauses          = 0U;
     other_thread    = NULL;
     on_lock         = NULL;
+    write_begins    = false;
     mutex_made      = false;
     mutex_held      = false;
     create_answer   = OSAL_ERR_NONE;
@@ -2631,6 +2643,46 @@ static void test_a_job_step_by_step(void)
     TEST_ASSERT_EQUAL(ATC_ERR_TIMEOUT, atc_process(&modem));
 }
 
+/* A command that has ended is not waited for. */
+static void nobody_waits(void)
+{
+    TEST_FAIL_MESSAGE("waits for a command that has ended");
+}
+
+/* Another thread begins atc_write() before the call has looked how its command ended. */
+static void test_another_thread_writes(void)
+{
+    static const exchange_t talk[] = {
+        { "AT", "\r\nOK\r\n", 0U, NULL },
+        { "AT+X", "\r\nERROR\r\n", 0U, NULL },
+    };
+
+    init();
+    play(talk, COUNT(talk));
+    write_begins = true;
+
+    /* Those that end before they begin. */
+    other_thread = nobody_waits;
+    tx_refused   = 1U;
+    TEST_ASSERT_EQUAL(ATC_ERR_UART, command("AT", "OK"));
+    modem.priv.step = 0U;
+    TEST_ASSERT_EQUAL(ATC_ERR_INVALID, command("", "OK"));
+    modem.priv.step = 0U;
+    TEST_ASSERT_EQUAL(ATC_ERR_INVALID,
+                      atc_command_data(&modem, "AT", "x", 0U, "OK", NULL, 0U, SOON));
+    modem.priv.step = 0U;
+    tx_refused      = 1U;
+    TEST_ASSERT_EQUAL(ATC_ERR_UART, atc_command_nb(&modem, "AT", "OK", answer, 10U, SOON));
+    modem.priv.step = 0U;
+
+    /* And those the module answers. */
+    other_thread = NULL;
+    TEST_ASSERT_EQUAL(ATC_ERR_NONE, command("AT", "OK"));
+    modem.priv.step = 0U;
+    TEST_ASSERT_EQUAL(ATC_ERR_ERROR, command("AT+X", "OK"));
+    modem.priv.step = 0U;
+}
+
 /* What another thread gets while one waits. */
 static void disturb(void)
 {
@@ -2966,6 +3018,7 @@ int main(void)
         RUN_TEST(test_a_device_that_answers);
         RUN_TEST(test_a_text_is_out);
         RUN_TEST(test_a_job_step_by_step);
+        RUN_TEST(test_another_thread_writes);
         RUN_TEST(test_another_thread);
         RUN_TEST(test_another_thread_reads);
         RUN_TEST(test_a_wait_for_the_mutex);
